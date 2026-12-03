@@ -36,18 +36,47 @@ def get_db_credentials():
     }
 
 
+def _read_dbms_output(cursor):
+    """
+    Read the lines that DBMS_OUTPUT.PUT_LINE wrote in this session.
+
+    Args:
+        cursor: Cursor of the connection where DBMS_OUTPUT was enabled
+
+    Returns:
+        list: Output lines (empty if nothing was written or reading fails)
+    """
+    lines = []
+    try:
+        line_var = cursor.var(str)
+        status_var = cursor.var(int)
+        while True:
+            cursor.callproc("dbms_output.get_line", (line_var, status_var))
+            if status_var.getvalue() != 0:
+                break
+            lines.append(line_var.getvalue() or "")
+    except Exception as e:
+        logger.warning(f"Could not read DBMS_OUTPUT: {e}")
+    return lines
+
+
 def execute_query(sql):
     """
     Execute SQL query on Oracle database.
+
+    DBMS_OUTPUT is enabled for the session, so lines written with
+    DBMS_OUTPUT.PUT_LINE are returned with the result.
 
     Args:
         sql (str): SQL query to execute
 
     Returns:
-        list: Query execution results
+        list | dict: Query execution results. If DBMS_OUTPUT lines were
+        written, {"rows": [...], "dbms_output": [...]}.
 
     Raises:
-        Exception: If query execution fails
+        Exception: If query execution fails. DBMS_OUTPUT lines written before
+        the error are appended to the message.
     """
     credentials = get_db_credentials()
     connection = None
@@ -59,6 +88,7 @@ def execute_query(sql):
             dsn=credentials["dsn"],
         )
         cursor = connection.cursor()
+        cursor.callproc("dbms_output.enable", [None])
         cursor.execute(sql)
 
         # 結果セット取得を安全に試行
@@ -91,15 +121,22 @@ def execute_query(sql):
             logger.info("Statement executed (no result set to fetch)")
             query_result = []
 
+        output_lines = _read_dbms_output(cursor)
+
         connection.commit()
         logger.info("Transaction committed")
 
+        if output_lines:
+            return {"rows": query_result, "dbms_output": output_lines}
         return query_result
 
     except Exception as e:
         logger.error(f"Error executing query: {e}")
+        output_lines = _read_dbms_output(cursor) if cursor else []
         if connection:
             connection.rollback()
+        if output_lines:
+            raise Exception(f"{e} | dbms_output before the error: {output_lines}") from e
         raise
     finally:
         if cursor:
